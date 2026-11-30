@@ -1,0 +1,135 @@
+const express = require('express');
+const cors = require('cors');
+const Imap = require('imap');
+const { simpleParser } = require('mailparser');
+const { Redis } = require('@upstash/redis');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+// Upstash Redis (free) — Vercel env variables me daalo
+const redis = new Redis({
+  url: process.env.UPSTASH_REDIS_REST_URL,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN,
+});
+
+// ================= START: Gmail connect test =================
+app.post('/start', async (req, res) => {
+  const { gmail, appPassword } = req.body;
+
+  if (!gmail || !appPassword) {
+    return res.json({ status: 'error', message: 'Gmail/App Password missing' });
+  }
+
+  const imap = new Imap({
+    user: gmail,
+    password: appPassword.replace(/\s/g, ''),
+    host: 'imap.gmail.com',
+    port: 993,
+    tls: true,
+    tlsOptions: { rejectUnauthorized: false }
+  });
+
+  imap.once('ready', async () => {
+    imap.end();
+    // Credentials Redis me save karo
+    await redis.set('gmail:' + gmail, appPassword.replace(/\s/g, ''));
+    res.json({ status: 'ok', message: 'Gmail connected' });
+  });
+
+  imap.once('error', (err) => {
+    res.json({ status: 'error', message: 'Gmail connect fail: ' + err.message });
+  });
+
+  imap.connect();
+});
+
+// ================= POLL: har call par Gmail check =================
+app.get('/poll', async (req, res) => {
+  const { gmail } = req.query;
+  if (!gmail) return res.json({ payments: [] });
+
+  const appPassword = await redis.get('gmail:' + gmail);
+  if (!appPassword) return res.json({ payments: [] });
+
+  const payments = await checkGmailNow(gmail, appPassword);
+  res.json({ payments });
+});
+
+// ================= Gmail check (on-demand) =================
+function checkGmailNow(gmail, appPassword) {
+  return new Promise((resolve) => {
+    const imap = new Imap({
+      user: gmail,
+      password: appPassword,
+      host: 'imap.gmail.com',
+      port: 993,
+      tls: true,
+      tlsOptions: { rejectUnauthorized: false }
+    });
+
+    const payments = [];
+
+    imap.once('ready', () => {
+      imap.openBox('INBOX', false, () => {
+        imap.search(['UNSEEN'], (err, results) => {
+          if (err || !results || results.length === 0) {
+            imap.end();
+            return resolve(payments);
+          }
+          const fetch = imap.fetch(results, { bodies: '' });
+          fetch.on('message', (msg) => {
+            msg.on('body', (stream) => {
+              simpleParser(stream, (err, parsed) => {
+                if (err) return;
+                const p = processEmail(parsed);
+                if (p) payments.push(p);
+              });
+            });
+          });
+          fetch.once('end', () => {
+            imap.end();
+            resolve(payments);
+          });
+        });
+      });
+    });
+
+    imap.once('error', () => resolve(payments));
+    imap.connect();
+  });
+}
+
+// ================= FamPay email parse =================
+function processEmail(parsed) {
+  const subject = (parsed.subject || '').toLowerCase();
+  const text = (parsed.text || '').toLowerCase();
+  const body = subject + ' ' + text;
+
+  if (!body.includes('fampay') && !body.includes('fam pay')) return null;
+
+  const amountMatch = body.match(/(?:₹|rs\.?|inr)\s*([\d,]+)/i);
+  const amount = amountMatch ? amountMatch[1].replace(/,/g, '') : '0';
+
+  let sender = 'Kisi ne';
+  const senderMatch = body.match(/(?:from|sent by|dwara)\s+([a-z\s]{3,30})/i);
+  if (senderMatch) sender = senderMatch[1].trim();
+
+  const utrMatch = body.match(/\b(\d{12})\b/);
+  const utr = utrMatch ? utrMatch[1] : 'N/A';
+
+  return {
+    amount,
+    sender: sender.replace(/\b\w/g, c => c.toUpperCase()),
+    utr,
+    time: new Date().toISOString()
+  };
+}
+
+// ================= Health check =================
+app.get('/', (req, res) => {
+  res.json({ status: 'ok', message: 'FamApp backend running' });
+});
+
+module.exports = app;
